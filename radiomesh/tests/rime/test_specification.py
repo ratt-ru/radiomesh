@@ -7,6 +7,7 @@ from radiomesh.rime import (
   STOKES_TO_CORR_CONV,
   CompiledRime,
   RimeSpecificationError,
+  Term,
   compile_rime,
 )
 
@@ -30,6 +31,15 @@ class E:
 DEFAULTS = {"G": G, "K": K, "B": B}
 
 
+def chain(*items):
+  """The expected chain: "Gp" is Term("G", "p"), and a tuple is the group"""
+
+  def term(t):
+    return Term(t[0], t[1:])
+
+  return tuple(tuple(map(term, i)) if isinstance(i, tuple) else term(i) for i in items)
+
+
 def test_a_full_stokes_to_linear_spec_compiles():
   compiled = compile_rime(
     "[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]",
@@ -39,9 +49,7 @@ def test_a_full_stokes_to_linear_spec_compiles():
   )
   assert compiled == CompiledRime(
     bindings={"G": G, "K": K, "B": B},
-    p=("G",),
-    pq=("K", "B"),
-    q=("G",),
+    chain=chain("Gp", ("Kpq", "Bpq"), "Gq"),
     inputs=("I", "Q", "U", "V"),
     outputs=("XX", "XY", "YX", "YY"),
     direction="forward",
@@ -57,8 +65,7 @@ def test_the_callers_terms_win_over_the_defaults():
     "forward",
   )
   assert compiled.bindings == {"G": E, "E": E, "K": K, "B": B}
-  assert compiled.p == ("G", "E")
-  assert compiled.q == ("E", "G")
+  assert compiled.chain == chain("Gp", ("Ep", "Kpq", "Bpq", "Eq"), "Gq")
 
 
 def test_defaults_the_spec_leaves_out_are_not_bound():
@@ -90,17 +97,17 @@ def test_feasible_subsets_compile_in_the_order_written(
 
 
 @pytest.mark.parametrize(
-  "rime, p, pq",
+  "rime, expected",
   [
-    ("[Gp, Bpq, Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]", ("G",), ("B",)),
-    ("[Gp, Kpq, Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]", ("G",), ("K",)),
-    ("[Gp, Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]", ("G",), ()),
-    ("[]: [I, Q] -> [XX, YY]", (), ()),
+    ("[Gp, (Bpq), Gq]", chain("Gp", ("Bpq",), "Gq")),
+    ("[Gp, (Kpq), Gq]", chain("Gp", ("Kpq",), "Gq")),
+    ("[Gp, Gq]", chain("Gp", "Gq")),
+    ("[]", ()),
   ],
 )
-def test_no_term_is_required(rime, p, pq):
-  compiled = compile_rime(rime, {}, DEFAULTS, "forward")
-  assert (compiled.p, compiled.pq) == (p, pq)
+def test_no_term_is_required(rime, expected):
+  compiled = compile_rime(f"{rime}: [I, Q] -> [XX, YY]", {}, DEFAULTS, "forward")
+  assert compiled.chain == expected
 
 
 def raises(match):
@@ -117,7 +124,7 @@ def raises(match):
   ],
 )
 def test_terms_must_be_ordered_p_pq_q(chain, named):
-  with raises(f"'{named}'.*p, pq, q"):
+  with raises(f"Term '{named}' follows"):
     compile_rime(f"{chain}: [I, Q] -> [XX]", {}, DEFAULTS | {"E": E}, "forward")
 
 
@@ -241,9 +248,39 @@ def test_malformed_specs_raise(rime, named):
     compile_rime(rime, {}, DEFAULTS, "forward")
 
 
-def test_a_group_is_flattened_into_the_chain():
-  compiled = compile_rime("[(Gp, Kpq, Gq)]: [I, Q] -> [XX]", {}, DEFAULTS, "forward")
-  assert (compiled.p, compiled.pq, compiled.q) == (("G",), ("K",), ("G",))
+@pytest.mark.parametrize(
+  "rime, expected",
+  [
+    ("[(Gp, Kpq, Gq)]", chain(("Gp", "Kpq", "Gq"))),
+    ("[Gp, (Lp, Kpq, Bpq, Lq), Gq]", chain("Gp", ("Lp", "Kpq", "Bpq", "Lq"), "Gq")),
+    ("[Gp, Mpq, (Lp, Kpq, Lq), Gq]", chain("Gp", "Mpq", ("Lp", "Kpq", "Lq"), "Gq")),
+    ("[Gp, (Lp, Kpq, Lq), Mpq, Gq]", chain("Gp", ("Lp", "Kpq", "Lq"), "Mpq", "Gq")),
+    ("[Gp, Mpq, Gq]", chain("Gp", "Mpq", "Gq")),
+    ("[Gp, Kpq, Gq]", chain("Gp", "Kpq", "Gq")),
+    ("[Gp, (Gp, Kpq, Gq), Gq]", chain("Gp", ("Gp", "Kpq", "Gq"), "Gq")),
+  ],
+)
+def test_the_chain_keeps_the_group_in_place(rime, expected):
+  terms = {s: s for s in "GLKBM"}
+  compiled = compile_rime(f"{rime}: [I, Q] -> [XX]", terms, {}, "forward")
+  assert compiled.chain == expected
+
+
+@pytest.mark.parametrize(
+  "rime, named",
+  [
+    ("[Gp, (Lp, Kpq), Lq, Gq]", "'Lq'.*mirror"),
+    ("[Gp, Lp, (Kpq, Lq), Gq]", "'Lp'.*mirror"),
+    ("[Gp, (Kpq), Lp, Lq, Gq]", "'Lp' follows the group"),
+    ("[Gp, Gq, (Kpq)]", "group follows 'Gq'"),
+    ("[Gp, (Kpq, Lp), Gq]", "'Lp' follows 'Kpq'"),
+    ("[Gp, (), Gq]", "empty"),
+  ],
+)
+def test_each_level_is_ordered_and_mirrored_on_its_own(rime, named):
+  terms = {s: s for s in "GLK"}
+  with raises(named):
+    compile_rime(f"{rime}: [I, Q] -> [XX]", terms, {}, "forward")
 
 
 def test_the_package_loads_only_the_spec_modules():
@@ -267,7 +304,7 @@ def test_the_direction_must_be_forward_or_adjoint():
 @pytest.mark.parametrize("group", ["(Kpq)", "( Kpq )", "(Kpq,)"])
 def test_a_one_term_group_needs_no_trailing_comma(group):
   compiled = compile_rime(f"[Gp, {group}, Gq]: [I, Q] -> [XX]", {}, DEFAULTS, "forward")
-  assert (compiled.p, compiled.pq, compiled.q) == (("G",), ("K",), ("G",))
+  assert compiled.chain == chain("Gp", ("Kpq",), "Gq")
 
 
 @pytest.mark.parametrize(

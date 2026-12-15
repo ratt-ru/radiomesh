@@ -4,8 +4,16 @@ A specification such as ``"[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY
 names the terms of the measurement equation in chain order, followed by a header
 that defines the polarisation conversion. Each term is a capital-letter symbol
 followed by its locality: ``p`` (the left antenna), ``pq`` (the baseline) or ``q``
-(the right antenna). A parenthesised group of terms, such as ``(Kpq, Bpq)`` or
-``(Kpq)``, is allowed once.
+(the right antenna).
+
+The parentheses hold the group: the terms inside the sum over sources. Terms
+outside the group must be direction-independent, and a specification with no
+group has no sum over sources, so ``[Gp, Kpq, Gq]`` says that all three terms are
+direction-independent. There is at most one group, written ``(Kpq, Bpq)`` or
+``(Kpq)``. At the outer level the group stands in a ``pq`` term's place, so the
+outer terms are ordered ``p``, then ``pq`` terms and the group, then ``q``. Inside
+the group, terms are ordered ``p``, ``pq``, ``q``. On each level, the ``p`` terms
+mirror the ``q`` terms.
 
 :func:`compile_rime` parses a specification, checks it, and merges a term map
 over a map of defaults into the binding of each symbol.
@@ -40,6 +48,21 @@ ONE_NAME_GROUP_REGEX = re.compile(r"\(\s*([A-Za-z_]\w*)\s*\)")
 TERM_REGEX = re.compile(r"(?P<symbol>[A-Z])(?P<locality>pq|p|q)")
 
 
+@dataclass(frozen=True)
+class Term:
+  """A term of a RIME specification, such as ``Gp``."""
+
+  symbol: str
+  locality: Locality
+
+  def __str__(self) -> str:
+    return f"{self.symbol}{self.locality}"
+
+
+Group = tuple[Term, ...]
+Chain = tuple["Term | Group", ...]
+
+
 class RimeSpecificationError(ValueError):
   """Raised when a RIME specification is invalid."""
 
@@ -55,9 +78,8 @@ class CompiledRime:
   Attributes:
     bindings: The binding of each symbol in the specification, in chain order:
       the caller's term map merged over the kernel's defaults.
-    p: The ``p`` symbols, in chain order.
-    pq: The ``pq`` symbols, in chain order.
-    q: The ``q`` symbols, in chain order.
+    chain: The terms as written, with the group, if any, as a nested tuple in
+      its place: ``[Gp, (Kpq, Bpq), Gq]`` gives ``(Gp, (Kpq, Bpq), Gq)``.
     inputs: The header's left-hand side, in the order written.
     outputs: The header's right-hand side, in the order written.
     direction: Whether the header is written forward or adjoint.
@@ -65,9 +87,7 @@ class CompiledRime:
   """
 
   bindings: Mapping[str, Any]
-  p: tuple[str, ...]
-  pq: tuple[str, ...]
-  q: tuple[str, ...]
+  chain: Chain
   inputs: tuple[str, ...]
   outputs: tuple[str, ...]
   direction: Direction
@@ -115,11 +135,8 @@ def _parse_header_side(source: str) -> tuple[str, ...]:
   return tuple(n.upper() for n in names)  # type: ignore[union-attr]
 
 
-def parse_rime(
-  rime: str,
-) -> tuple[tuple[tuple[str, Locality], ...], tuple[str, ...], tuple[str, ...]]:
-  """Parse a RIME specification into its terms, in chain order, as
-  ``(symbol, locality)`` pairs, and the two sides of its header."""
+def parse_rime(rime: str) -> tuple[Chain, tuple[str, ...], tuple[str, ...]]:
+  """Parse a RIME specification into its chain and the two sides of its header."""
   if len(parts := rime.split(":")) != 2:
     raise RimeParseError(f"RIME '{rime}' is not of the form '{RIME_EXEMPLAR}'")
 
@@ -134,7 +151,7 @@ def parse_rime(
   inputs = _parse_header_side(sides[0])
   outputs = _parse_header_side(sides[1])
 
-  terms: list[tuple[str, Locality]] = []
+  chain: list[Term | Group] = []
   groups = 0
 
   for element in _parse_names(chain_source, "RIME chain"):
@@ -143,21 +160,23 @@ def parse_rime(
         raise RimeParseError(
           f"RIME chain '{chain_source.strip()}' has more than one group of terms"
         )
-      terms.extend(_parse_term(t) for t in element)
+      if not element:
+        raise RimeParseError(f"RIME chain '{chain_source.strip()}' has an empty group")
+      chain.append(tuple(_parse_term(t) for t in element))
     else:
-      terms.append(_parse_term(element))
+      chain.append(_parse_term(element))
 
-  return tuple(terms), inputs, outputs
+  return tuple(chain), inputs, outputs
 
 
-def _parse_term(term: str) -> tuple[str, Locality]:
+def _parse_term(term: str) -> Term:
   if (m := TERM_REGEX.fullmatch(term)) is None:
     raise RimeParseError(
       f"Term '{term}' is not of the form Gp, Gpq or Gq, where G is the term's "
       f"symbol and p, pq or q its locality: the left antenna, the baseline "
       f"or the right antenna"
     )
-  return m.group("symbol"), m.group("locality")  # type: ignore[return-value]
+  return Term(m.group("symbol"), m.group("locality"))  # type: ignore[arg-type]
 
 
 def compile_rime(
@@ -193,20 +212,17 @@ def compile_rime(
   feed_type = _check_header(inputs, outputs, direction)
   merged = {**defaults, **terms}
 
-  if unbound := [s for s in dict.fromkeys(s for s, _ in chain) if s not in merged]:
+  symbols = dict.fromkeys(t.symbol for t in _terms(chain))
+
+  if unbound := [s for s in symbols if s not in merged]:
     raise RimeSpecificationError(
       f"Symbols {_quoted(unbound)} in '{rime}' aren't bound "
       "by the term map or the defaults"
     )
 
-  def symbols(locality: Locality) -> tuple[str, ...]:
-    return tuple(s for s, lo in chain if lo == locality)
-
   return CompiledRime(
-    bindings={s: merged[s] for s, _ in chain},
-    p=symbols("p"),
-    pq=symbols("pq"),
-    q=symbols("q"),
+    bindings={s: merged[s] for s in symbols},
+    chain=chain,
     inputs=inputs,
     outputs=outputs,
     direction=direction,
@@ -214,28 +230,60 @@ def compile_rime(
   )
 
 
+def _terms(chain: Chain) -> list[Term]:
+  """The chain's terms in order, with the group's spliced in"""
+  return [t for e in chain for t in (e if isinstance(e, tuple) else (e,))]
+
+
 LOCALITY_ORDER: Mapping[Locality, int] = {"p": 0, "pq": 1, "q": 2}
 
 
-def _check_chain(chain: tuple[tuple[str, Locality], ...]) -> None:
-  """Check that the terms are ordered p, pq, q"""
-  for (s0, lo0), (s1, lo1) in zip(chain, chain[1:]):
-    if LOCALITY_ORDER[lo1] < LOCALITY_ORDER[lo0]:
+def _check_chain(chain: Chain) -> None:
+  """Check the order and the mirroring of the outer level and of the group.
+  At the outer level, the group stands in a pq term's place."""
+
+  def rank(e: Term | Group) -> int:
+    return LOCALITY_ORDER["pq" if isinstance(e, tuple) else e.locality]
+
+  def name(e: Term | Group) -> str:
+    return "the group" if isinstance(e, tuple) else f"'{e}'"
+
+  for e0, e1 in zip(chain, chain[1:]):
+    if rank(e1) < rank(e0):
       raise RimeSpecificationError(
-        f"Term '{s1}{lo1}' follows '{s0}{lo0}', but terms must be ordered p, pq, q"
+        f"Term {name(e1)} follows {name(e0)}, but terms outside the group must "
+        f"be ordered p, then pq terms and the group, then q"
       )
 
-  p = [s for s, lo in chain if lo == "p"]
-  q = [s for s, lo in chain if lo == "q"][::-1]
+  groups = [e for e in chain if isinstance(e, tuple)]
+
+  for group in groups:
+    for t0, t1 in zip(group, group[1:]):
+      if LOCALITY_ORDER[t1.locality] < LOCALITY_ORDER[t0.locality]:
+        raise RimeSpecificationError(
+          f"Term '{t1}' follows '{t0}', but terms in the group must be "
+          f"ordered p, pq, q"
+        )
+
+  _check_mirror([e for e in chain if isinstance(e, Term)], "outside the group")
+
+  for group in groups:
+    _check_mirror(list(group), "in the group")
+
+
+def _check_mirror(terms: list[Term], where: str) -> None:
+  p = [t.symbol for t in terms if t.locality == "p"]
+  q = [t.symbol for t in terms if t.locality == "q"][::-1]
 
   for i in range(max(len(p), len(q))):
     if i >= len(q):
-      raise RimeSpecificationError(f"'{p[i]}p' has no q term to mirror it")
+      raise RimeSpecificationError(f"'{p[i]}p' has no q term {where} to mirror it")
     if i >= len(p):
-      raise RimeSpecificationError(f"'{q[i]}q' has no p term to mirror it")
+      raise RimeSpecificationError(f"'{q[i]}q' has no p term {where} to mirror it")
     if p[i] != q[i]:
       raise RimeSpecificationError(
-        f"'{p[i]}p' must mirror '{p[i]}q', but '{q[i]}q' stands in its place"
+        f"'{p[i]}p' must mirror '{p[i]}q' {where}, but '{q[i]}q' stands in its "
+        f"place"
       )
 
 

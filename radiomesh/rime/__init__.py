@@ -5,6 +5,7 @@ from radiomesh.rime.specification import (
   CompiledRime,
   RimeParseError,
   RimeSpecificationError,
+  Term,
   compile_rime,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
   "CompiledRime",
   "RimeParseError",
   "RimeSpecificationError",
+  "Term",
   "compile_rime",
 ]
