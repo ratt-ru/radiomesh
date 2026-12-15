@@ -45,6 +45,10 @@ RIME_EXEMPLAR = "[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]"
 STOKES = ("I", "Q", "U", "V")
 LINEAR_CORRS = ("XX", "XY", "YX", "YY")
 CIRCULAR_CORRS = ("RR", "RL", "LR", "LL")
+FEED_CORRS: Mapping[FeedType, tuple[str, ...]] = {
+  "linear": LINEAR_CORRS,
+  "circular": CIRCULAR_CORRS,
+}
 
 # A parenthesised single name, such as (Kpq)
 ONE_NAME_GROUP_REGEX = re.compile(r"\(\s*([A-Za-z_]\w*)\s*\)")
@@ -344,12 +348,12 @@ def _check_header(
 
   corrs = [c for c in inputs + outputs if c not in STOKES]
 
-  if set(corrs) <= set(LINEAR_CORRS):
-    feed_type: FeedType = "linear"
-  elif set(corrs) <= set(CIRCULAR_CORRS):
-    feed_type = "circular"
-  else:
+  feed_types = [f for f, fc in FEED_CORRS.items() if set(corrs) <= set(fc)]
+
+  if not feed_types:
     _raise_mixed_feeds(header, corrs)
+
+  feed_type = feed_types[0]
 
   if kinds == ("corrs", "corrs"):
     # The header can't show its direction, so the caller's is trusted
@@ -361,8 +365,9 @@ def _check_header(
   elif kinds == ("stokes", "corrs"):
     _check_buildable(header, inputs, outputs, STOKES_TO_CORR_CONV, STOKES)
   else:
-    feed_corrs = LINEAR_CORRS if feed_type == "linear" else CIRCULAR_CORRS
-    _check_buildable(header, inputs, outputs, CORR_TO_STOKES_CONV, feed_corrs)
+    _check_buildable(
+      header, inputs, outputs, CORR_TO_STOKES_CONV, FEED_CORRS[feed_type]
+    )
 
   return feed_type
 
@@ -372,13 +377,13 @@ def _check_buildable(
   inputs: tuple[str, ...],
   outputs: tuple[str, ...],
   table: Mapping[str, Mapping[tuple[str, str], Any]],
-  names: tuple[str, ...],
+  pair_names: tuple[str, ...],
 ) -> None:
   """Check that ``table`` builds every output from a pair of the inputs,
-  considering only the pairs drawn from ``names``. Missing values are never
-  filled with zeros here."""
+  considering only its pairs drawn from ``pair_names``, such as one feed's
+  correlations. Missing values are never filled with zeros here."""
   for output in outputs:
-    pairs = [p for p in table[output] if set(p) <= set(names)]
+    pairs = [p for p in table[output] if set(p) <= set(pair_names)]
     if not any(set(pair) <= set(inputs) for pair in pairs):
       raise RimeSpecificationError(
         f"Header '{header}' can't build {output!r} from its inputs: "
@@ -387,8 +392,9 @@ def _check_buildable(
 
 
 def _raise_mixed_feeds(header: str, corrs: list[str]) -> NoReturn:
-  linear = [c for c in dict.fromkeys(corrs) if c in LINEAR_CORRS]
-  circular = [c for c in dict.fromkeys(corrs) if c in CIRCULAR_CORRS]
+  corrs = list(dict.fromkeys(corrs))
+  linear = [c for c in corrs if c in LINEAR_CORRS]
+  circular = [c for c in corrs if c in CIRCULAR_CORRS]
   raise RimeSpecificationError(
     f"Header '{header}' mixes linear correlations {_quoted(linear)} and circular "
     f"correlations {_quoted(circular)}: they must be purely linear or "
