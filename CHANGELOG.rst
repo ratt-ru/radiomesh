@@ -3,6 +3,11 @@
 Changelog
 =========
 
+X.Y.Z (DD-MM-YYYY)
+------------------
+* Add a RIME specification compiler for Stokes to correlations headers,
+  ``radiomesh.rime.compile_rime``
+
 0.1.2 (14-07-2026)
 ------------------
 * Add DIAG and MINVAR versions of the generated Stokes expressions (:pr:`81`)

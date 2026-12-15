@@ -1,0 +1,264 @@
+import subprocess
+import sys
+
+import pytest
+
+from radiomesh.rime import (
+  STOKES_TO_CORR_CONV,
+  CompiledRime,
+  RimeSpecificationError,
+  compile_rime,
+)
+
+
+class G:
+  pass
+
+
+class K:
+  pass
+
+
+class B:
+  pass
+
+
+class E:
+  pass
+
+
+DEFAULTS = {"G": G, "K": K, "B": B}
+
+
+def test_a_full_stokes_to_linear_spec_compiles():
+  compiled = compile_rime(
+    "[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]",
+    {},
+    DEFAULTS,
+    "forward",
+  )
+  assert compiled == CompiledRime(
+    bindings={"G": G, "K": K, "B": B},
+    p=("G",),
+    pq=("K", "B"),
+    q=("G",),
+    inputs=("I", "Q", "U", "V"),
+    outputs=("XX", "XY", "YX", "YY"),
+    direction="forward",
+    feed_type="linear",
+  )
+
+
+def test_the_callers_terms_win_over_the_defaults():
+  compiled = compile_rime(
+    "[Gp, (Ep, Kpq, Bpq, Eq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]",
+    {"G": E, "E": E},
+    DEFAULTS,
+    "forward",
+  )
+  assert compiled.bindings == {"G": E, "E": E, "K": K, "B": B}
+  assert compiled.p == ("G", "E")
+  assert compiled.q == ("E", "G")
+
+
+def test_defaults_the_spec_leaves_out_are_not_bound():
+  compiled = compile_rime("[Gp, Gq]: [I, Q] -> [XX]", {}, DEFAULTS, "forward")
+  assert compiled.bindings == {"G": G}
+
+
+@pytest.mark.parametrize(
+  "rime, inputs, outputs, feed_type",
+  [
+    ("[Gp, Kpq, Gq]: [I, Q] -> [XX, YY]", ("I", "Q"), ("XX", "YY"), "linear"),
+    ("[Gp, Kpq, Gq]: [I, V] -> [RR, LL]", ("I", "V"), ("RR", "LL"), "circular"),
+    ("[Gp, Kpq, Gq]: [Q, I] -> [YY, XX]", ("Q", "I"), ("YY", "XX"), "linear"),
+    ("[Gp, Kpq, Gq]: [v, u] -> [xy]", ("V", "U"), ("XY",), "linear"),
+    (
+      "[Gp, Kpq, Gq]: [V, U, Q, I] -> [LL, LR, RL, RR]",
+      ("V", "U", "Q", "I"),
+      ("LL", "LR", "RL", "RR"),
+      "circular",
+    ),
+  ],
+)
+def test_feasible_subsets_compile_in_the_order_written(
+  rime, inputs, outputs, feed_type
+):
+  compiled = compile_rime(rime, {}, DEFAULTS, "forward")
+  assert (compiled.inputs, compiled.outputs) == (inputs, outputs)
+  assert compiled.feed_type == feed_type
+
+
+@pytest.mark.parametrize(
+  "rime, p, pq",
+  [
+    ("[Gp, Bpq, Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]", ("G",), ("B",)),
+    ("[Gp, Kpq, Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]", ("G",), ("K",)),
+    ("[Gp, Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]", ("G",), ()),
+    ("[]: [I, Q] -> [XX, YY]", (), ()),
+  ],
+)
+def test_no_term_is_required(rime, p, pq):
+  compiled = compile_rime(rime, {}, DEFAULTS, "forward")
+  assert (compiled.p, compiled.pq) == (p, pq)
+
+
+def raises(match):
+  return pytest.raises(RimeSpecificationError, match=match)
+
+
+@pytest.mark.parametrize(
+  "chain, named",
+  [
+    ("[Gq, Gp]", "Gp"),
+    ("[Gp, Kpq, Gq, Bpq]", "Bpq"),
+    ("[Gp, (Kpq, Ep), Eq, Gq]", "Ep"),
+    ("[Kpq, Gq, Gp]", "Gp"),
+  ],
+)
+def test_terms_must_be_ordered_p_pq_q(chain, named):
+  with raises(f"'{named}'.*p, pq, q"):
+    compile_rime(f"{chain}: [I, Q] -> [XX]", {}, DEFAULTS | {"E": E}, "forward")
+
+
+@pytest.mark.parametrize(
+  "chain, named",
+  [
+    ("[Gp, Kpq]", "Gp"),
+    ("[Kpq, Gq]", "Gq"),
+    ("[Gp, Ep, Gq, Eq]", "Gp"),
+    ("[Gp, Ep, Gq]", "Ep"),
+    ("[Gp, Eq]", "Gp"),
+  ],
+)
+def test_p_terms_must_mirror_q_terms(chain, named):
+  with raises(f"'{named}'.*mirror"):
+    compile_rime(f"{chain}: [I, Q] -> [XX]", {}, DEFAULTS | {"E": E}, "forward")
+
+
+@pytest.mark.parametrize(
+  "chain, terms, named",
+  [
+    ("[Gp, (Ep, Kpq, Eq), Gq]", {}, "E"),
+    ("[Gp, Zpq, Gq]", {"E": E}, "Z"),
+  ],
+)
+def test_every_symbol_must_be_bound(chain, terms, named):
+  with raises(f"'{named}'.*bound"):
+    compile_rime(f"{chain}: [I, Q] -> [XX]", terms, DEFAULTS, "forward")
+
+
+def test_no_symbol_is_bound_without_defaults():
+  with raises("'G'.*bound"):
+    compile_rime("[Gp, Gq]: [I, Q] -> [XX]", {}, {}, "forward")
+
+
+@pytest.mark.parametrize(
+  "header, named",
+  [
+    ("[I, Q, U, V] -> [XX, RR]", "'XX'.*'RR'"),
+    ("[I, Q, U, V] -> [LL, XY]", "'XY'.*'LL'"),
+  ],
+)
+def test_correlations_must_be_purely_linear_or_circular(header, named):
+  with raises(f"{named}.*linear.*circular"):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, "forward")
+
+
+@pytest.mark.parametrize(
+  "header, named",
+  [
+    ("[I, Q, U, V] -> [XX, XY, YX, YY]", r"\[I, Q, U, V\] -> \[XX, XY, YX, YY\]"),
+    ("[I] -> [RR]", r"\[I\] -> \[RR\]"),
+  ],
+)
+def test_a_forward_header_raises_when_the_direction_is_adjoint(header, named):
+  with raises(f"{named}.*forward.*adjoint"):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, "adjoint")
+
+
+def test_an_adjoint_header_raises_when_the_direction_is_forward():
+  with raises(r"\[XX, YY\] -> \[I, Q\].*adjoint.*forward"):
+    compile_rime("[Gp, Gq]: [XX, YY] -> [I, Q]", {}, DEFAULTS, "forward")
+
+
+@pytest.mark.parametrize(
+  "header, named",
+  [
+    ("[XX, YY] -> [I, Q]", "'I', 'Q'"),
+    ("[XX, YY] -> [XX, YY]", "'XX', 'YY'"),
+  ],
+)
+def test_correlations_on_the_image_side_are_not_supported_yet(header, named):
+  with raises(f"{named}"):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, "adjoint")
+
+
+@pytest.mark.parametrize(
+  "header, named",
+  [
+    ("[I] -> [XX, YY]", r"'XX'.*\('I', 'Q'\)"),
+    ("[I, Q] -> [XX, XY]", r"'XY'.*\('U', 'V'\)"),
+    ("[I, Q, U] -> [XY]", r"'XY'.*\('U', 'V'\)"),
+    ("[V] -> [RR]", r"'RR'.*\('I', 'V'\)"),
+    ("[I, V] -> [RR, RL]", r"'RL'.*\('Q', 'U'\)"),
+  ],
+)
+def test_every_output_must_be_built_from_the_inputs(header, named):
+  with raises(named):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, "forward")
+
+
+def test_the_feasibility_check_follows_the_conversion_table():
+  for corr, pairs in STOKES_TO_CORR_CONV.items():
+    for pair in pairs:
+      compiled = compile_rime(f"[]: [{', '.join(pair)}] -> [{corr}]", {}, {}, "forward")
+      assert compiled.outputs == (corr,)
+
+
+@pytest.mark.parametrize(
+  "rime, named",
+  [
+    ("[Gp, Gq] [I] -> [XX]", "not of the form"),
+    ("[Gp, Gq]: [I, Q] [XX]", "not of the form"),
+    ("[Gp, Gq: [I, Q] -> [XX]", "isn't a list"),
+    ("Gp: [I, Q] -> [XX]", "bracketed list"),
+    ("[Gp, 1, Gq]: [I, Q] -> [XX]", "'1'"),
+    ("[Gp, (Kpq, (Bpq, Ep)), Gq]: [I, Q] -> [XX]", r"\(Bpq, Ep\)"),
+    ("[(Gp, Ep), (Eq, Gq)]: [I, Q] -> [XX]", "more than one group"),
+    ("[Gpx, Gq]: [I, Q] -> [XX]", "'Gpx'"),
+    ("[gp, gq]: [I, Q] -> [XX]", "'gp'"),
+    ("[Gp, Gq]: [(I, Q)] -> [XX]", "can't hold a group"),
+    ("[Gp, Gq]: [I, Q, P] -> [XX]", "'P'"),
+    ("[Gp, Gq]: [I, Q, I] -> [XX]", "repeats 'I'"),
+    ("[Gp, Gq]: [I, Q] -> []", "empty"),
+    ("[Gp, Gq]: [I, XX] -> [XX]", "mixes Stokes parameters and correlations"),
+    ("[Gp, Gq]: [I, Q] -> [I]", "no correlations"),
+  ],
+)
+def test_malformed_specs_raise(rime, named):
+  with raises(named):
+    compile_rime(rime, {}, DEFAULTS, "forward")
+
+
+def test_a_group_is_flattened_into_the_chain():
+  compiled = compile_rime("[(Gp, Kpq, Gq)]: [I, Q] -> [XX]", {}, DEFAULTS, "forward")
+  assert (compiled.p, compiled.pq, compiled.q) == (("G",), ("K",), ("G",))
+
+
+def test_the_package_loads_only_the_spec_modules():
+  code = (
+    "import sys, radiomesh.rime; "
+    "print(sorted(m for m in sys.modules if m.startswith('radiomesh.rime')))"
+  )
+  out = subprocess.run(
+    [sys.executable, "-c", code], capture_output=True, text=True, check=True
+  )
+  assert out.stdout.strip() == str(
+    ["radiomesh.rime", "radiomesh.rime.conversion", "radiomesh.rime.specification"]
+  )
+
+
+def test_the_direction_must_be_forward_or_adjoint():
+  with raises("'sideways'.*'forward'.*'adjoint'"):
+    compile_rime("[Gp, Gq]: [I, Q] -> [XX]", {}, DEFAULTS, "sideways")  # type: ignore[arg-type]
