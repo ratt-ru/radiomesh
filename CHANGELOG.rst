@@ -7,6 +7,9 @@ X.Y.Z (DD-MM-YYYY)
 ------------------
 * Add a RIME specification compiler for Stokes to correlations headers,
   ``radiomesh.rime.compile_rime``
+* Accept correlations on the image side of a RIME specification: correlations
+  to Stokes headers, written adjoint, and correlations to correlations headers.
+  Add ``CORR_TO_STOKES_CONV`` and its adjoint, ``CORR_TO_STOKES_ADJOINT_CONV``
 
 0.1.2 (14-07-2026)
 ------------------

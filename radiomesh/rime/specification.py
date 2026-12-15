@@ -2,9 +2,14 @@
 
 A specification such as ``"[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]"``
 names the terms of the measurement equation in chain order, followed by a header
-that defines the polarisation conversion. Each term is a capital-letter symbol
-followed by its locality: ``p`` (the left antenna), ``pq`` (the baseline) or ``q``
-(the right antenna).
+that defines the polarisation conversion. A header converts Stokes parameters to
+correlations (``[I, Q, U, V] -> [XX, XY, YX, YY]``, written forward), correlations
+to Stokes parameters (``[XX, XY, YX, YY] -> [I, Q, U, V]``, written adjoint), or
+selects correlations (``[XX, XY, YX, YY] -> [XX, XY, YX, YY]``, either
+direction).
+
+Each term is a capital-letter symbol followed by its locality: ``p`` (the left
+antenna), ``pq`` (the baseline) or ``q`` (the right antenna).
 
 The parentheses hold the group: the terms inside the sum over sources. Terms
 outside the group must be direction-independent, and a specification with no
@@ -27,7 +32,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn, get_args
 
-from radiomesh.rime.conversion import STOKES_TO_CORR_CONV
+from radiomesh.rime.conversion import CORR_TO_STOKES_CONV, STOKES_TO_CORR_CONV
 
 Direction = Literal["forward", "adjoint"]
 FeedType = Literal["linear", "circular"]
@@ -40,6 +45,10 @@ RIME_EXEMPLAR = "[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]"
 STOKES = ("I", "Q", "U", "V")
 LINEAR_CORRS = ("XX", "XY", "YX", "YY")
 CIRCULAR_CORRS = ("RR", "RL", "LR", "LL")
+FEED_CORRS: Mapping[FeedType, tuple[str, ...]] = {
+  "linear": LINEAR_CORRS,
+  "circular": CIRCULAR_CORRS,
+}
 
 # A parenthesised single name, such as (Kpq)
 ONE_NAME_GROUP_REGEX = re.compile(r"\(\s*([A-Za-z_]\w*)\s*\)")
@@ -193,7 +202,9 @@ def compile_rime(
     terms: The caller's map from symbols to bindings.
     defaults: The kernel's default map, which ``terms`` is merged over.
     direction: The direction of the kernel's operator: ``"forward"`` headers
-      have correlations on the right, ``"adjoint"`` ones on the left.
+      have correlations on the right, ``"adjoint"`` ones on the left. A
+      correlations to correlations header can't show its direction, so it is
+      taken from here.
 
   Returns:
     The compiled specification.
@@ -335,35 +346,55 @@ def _check_header(
       f"but the direction is adjoint"
     )
 
-  if kinds[0] == "corrs":
-    raise RimeSpecificationError(
-      f"Header '{header}' has correlations on the left, producing "
-      f"{_quoted(outputs)}, but only Stokes to correlations headers "
-      f"are supported"
-    )
+  corrs = [c for c in inputs + outputs if c not in STOKES]
 
-  if set(outputs) <= set(LINEAR_CORRS):
-    feed_type: FeedType = "linear"
-  elif set(outputs) <= set(CIRCULAR_CORRS):
-    feed_type = "circular"
-  else:
-    _raise_mixed_feeds(header, outputs)
+  feed_types = [f for f, fc in FEED_CORRS.items() if set(corrs) <= set(fc)]
 
-  # Missing Stokes values are never filled with zeros here
-  for output in outputs:
-    pairs = STOKES_TO_CORR_CONV[output]
-    if not any(set(pair) <= set(inputs) for pair in pairs):
+  if not feed_types:
+    _raise_mixed_feeds(header, corrs)
+
+  feed_type = feed_types[0]
+
+  if kinds == ("corrs", "corrs"):
+    # The header can't show its direction, so the caller's is trusted
+    if missing := [c for c in outputs if c not in inputs]:
       raise RimeSpecificationError(
-        f"Header '{header}' can't build {output!r} from its inputs: "
-        f"it needs one of the input pairs {_quoted(map(str, pairs))}"
+        f"Header '{header}' can't produce {_quoted(missing)}: each output of "
+        f"a correlations to correlations header must be among its inputs"
       )
+  elif kinds == ("stokes", "corrs"):
+    _check_buildable(header, inputs, outputs, STOKES_TO_CORR_CONV, STOKES)
+  else:
+    _check_buildable(
+      header, inputs, outputs, CORR_TO_STOKES_CONV, FEED_CORRS[feed_type]
+    )
 
   return feed_type
 
 
-def _raise_mixed_feeds(header: str, outputs: tuple[str, ...]) -> NoReturn:
-  linear = [c for c in outputs if c in LINEAR_CORRS]
-  circular = [c for c in outputs if c in CIRCULAR_CORRS]
+def _check_buildable(
+  header: str,
+  inputs: tuple[str, ...],
+  outputs: tuple[str, ...],
+  table: Mapping[str, Mapping[tuple[str, str], Any]],
+  pair_names: tuple[str, ...],
+) -> None:
+  """Check that ``table`` builds every output from a pair of the inputs,
+  considering only its pairs drawn from ``pair_names``, such as one feed's
+  correlations. Missing values are never filled with zeros here."""
+  for output in outputs:
+    pairs = [p for p in table[output] if set(p) <= set(pair_names)]
+    if not any(set(pair) <= set(inputs) for pair in pairs):
+      raise RimeSpecificationError(
+        f"Header '{header}' can't build {output!r} from its inputs: "
+        f"it needs the input pair {_quoted(map(str, pairs))}"
+      )
+
+
+def _raise_mixed_feeds(header: str, corrs: list[str]) -> NoReturn:
+  corrs = list(dict.fromkeys(corrs))
+  linear = [c for c in corrs if c in LINEAR_CORRS]
+  circular = [c for c in corrs if c in CIRCULAR_CORRS]
   raise RimeSpecificationError(
     f"Header '{header}' mixes linear correlations {_quoted(linear)} and circular "
     f"correlations {_quoted(circular)}: they must be purely linear or "

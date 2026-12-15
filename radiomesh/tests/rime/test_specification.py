@@ -189,16 +189,21 @@ def test_an_adjoint_header_raises_when_the_direction_is_forward():
     compile_rime("[Gp, Gq]: [XX, YY] -> [I, Q]", {}, DEFAULTS, "forward")
 
 
-@pytest.mark.parametrize(
-  "header, named",
-  [
-    ("[XX, YY] -> [I, Q]", "'I', 'Q'"),
-    ("[XX, YY] -> [XX, YY]", "'XX', 'YY'"),
-  ],
-)
-def test_correlations_on_the_image_side_are_not_supported_yet(header, named):
-  with raises(f"{named}"):
-    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, "adjoint")
+def test_a_full_linear_to_stokes_spec_compiles_adjoint():
+  compiled = compile_rime(
+    "[Gp, (Kpq, Bpq), Gq]: [XX, XY, YX, YY] -> [I, Q, U, V]",
+    {},
+    DEFAULTS,
+    "adjoint",
+  )
+  assert compiled == CompiledRime(
+    bindings={"G": G, "K": K, "B": B},
+    chain=chain("Gp", ("Kpq", "Bpq"), "Gq"),
+    inputs=("XX", "XY", "YX", "YY"),
+    outputs=("I", "Q", "U", "V"),
+    direction="adjoint",
+    feed_type="linear",
+  )
 
 
 @pytest.mark.parametrize(
@@ -317,3 +322,103 @@ def test_a_one_term_group_needs_no_trailing_comma(group):
 def test_a_one_term_group_counts_as_a_group(rime, named):
   with raises(named):
     compile_rime(rime, {}, DEFAULTS, "forward")
+
+
+@pytest.mark.parametrize(
+  "header, named",
+  [
+    ("[XX] -> [I]", r"'I'.*\('XX', 'YY'\)"),
+    ("[XX, YY] -> [I, U]", r"'U'.*\('XY', 'YX'\)"),
+    ("[XY] -> [V]", r"'V'.*\('XY', 'YX'\)"),
+    ("[RR, LL] -> [Q]", r"'Q'.*\('RL', 'LR'\)"),
+    ("[RL, LR] -> [V]", r"'V'.*\('RR', 'LL'\)"),
+  ],
+)
+def test_every_stokes_output_must_be_built_from_the_correlations(header, named):
+  with raises(named):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, "adjoint")
+
+
+@pytest.mark.parametrize("direction", ["forward", "adjoint"])
+@pytest.mark.parametrize(
+  "header, named",
+  [
+    ("[XX, YY] -> [XX, XY]", "'XY'"),
+    ("[RR] -> [LL, RR]", "'LL'"),
+  ],
+)
+def test_correlation_outputs_must_be_among_the_correlation_inputs(
+  header, named, direction
+):
+  with raises(f"{named}.*must be among its inputs"):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, direction)
+
+
+@pytest.mark.parametrize(
+  "header, inputs, outputs, feed_type",
+  [
+    ("[XX, YY] -> [I, Q]", ("XX", "YY"), ("I", "Q"), "linear"),
+    ("[YX, XY] -> [V, U]", ("YX", "XY"), ("V", "U"), "linear"),
+    ("[XX, XY, YX, YY] -> [U]", ("XX", "XY", "YX", "YY"), ("U",), "linear"),
+    ("[RR, LL] -> [I, V]", ("RR", "LL"), ("I", "V"), "circular"),
+    (
+      "[LL, LR, RL, RR] -> [V, U, Q, I]",
+      ("LL", "LR", "RL", "RR"),
+      ("V", "U", "Q", "I"),
+      "circular",
+    ),
+  ],
+)
+def test_feasible_correlations_to_stokes_subsets_compile_in_the_order_written(
+  header, inputs, outputs, feed_type
+):
+  compiled = compile_rime(f"[Gp, Kpq, Gq]: {header}", {}, DEFAULTS, "adjoint")
+  assert (compiled.inputs, compiled.outputs) == (inputs, outputs)
+  assert compiled.feed_type == feed_type
+
+
+@pytest.mark.parametrize("direction", ["forward", "adjoint"])
+def test_a_correlations_to_correlations_spec_compiles_in_either_direction(direction):
+  compiled = compile_rime(
+    "[Gp, (Kpq, Bpq), Gq]: [XX, XY, YX, YY] -> [XX, XY, YX, YY]",
+    {},
+    DEFAULTS,
+    direction,
+  )
+  assert compiled == CompiledRime(
+    bindings={"G": G, "K": K, "B": B},
+    chain=chain("Gp", ("Kpq", "Bpq"), "Gq"),
+    inputs=("XX", "XY", "YX", "YY"),
+    outputs=("XX", "XY", "YX", "YY"),
+    direction=direction,
+    feed_type="linear",
+  )
+
+
+@pytest.mark.parametrize("direction", ["forward", "adjoint"])
+@pytest.mark.parametrize(
+  "header, inputs, outputs, feed_type",
+  [
+    ("[XX, YY] -> [YY, XX]", ("XX", "YY"), ("YY", "XX"), "linear"),
+    ("[RR, RL, LR, LL] -> [RL]", ("RR", "RL", "LR", "LL"), ("RL",), "circular"),
+  ],
+)
+def test_correlations_to_correlations_subsets_compile_in_the_order_written(
+  header, inputs, outputs, feed_type, direction
+):
+  compiled = compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, direction)
+  assert (compiled.inputs, compiled.outputs) == (inputs, outputs)
+  assert compiled.feed_type == feed_type
+
+
+@pytest.mark.parametrize(
+  "header, direction, named",
+  [
+    ("[XX, YY] -> [RR, LL]", "forward", "'XX', 'YY'.*'RR', 'LL'"),
+    ("[RR, LL] -> [XX]", "adjoint", "'XX'.*'RR', 'LL'"),
+    ("[XX, YY, RR, LL] -> [I]", "adjoint", "'XX', 'YY'.*'RR', 'LL'"),
+  ],
+)
+def test_correlations_on_both_sides_must_share_a_feed_type(header, direction, named):
+  with raises(f"{named}.*purely linear or purely circular"):
+    compile_rime(f"[Gp, Gq]: {header}", {}, DEFAULTS, direction)
