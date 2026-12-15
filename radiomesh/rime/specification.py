@@ -4,7 +4,8 @@ A specification such as ``"[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY
 names the terms of the measurement equation in chain order, followed by a header
 that defines the polarisation conversion. Each term is a capital-letter symbol
 followed by its locality: ``p`` (the left antenna), ``pq`` (the baseline) or ``q``
-(the right antenna). A parenthesised group of terms is allowed, once.
+(the right antenna). A parenthesised group of terms, such as ``(Kpq, Bpq)`` or
+``(Kpq)``, is allowed once.
 
 :func:`compile_rime` parses a specification, checks it, and merges a term map
 over a map of defaults into the binding of each symbol.
@@ -31,6 +32,9 @@ RIME_EXEMPLAR = "[Gp, (Kpq, Bpq), Gq]: [I, Q, U, V] -> [XX, XY, YX, YY]"
 STOKES = ("I", "Q", "U", "V")
 LINEAR_CORRS = ("XX", "XY", "YX", "YY")
 CIRCULAR_CORRS = ("RR", "RL", "LR", "LL")
+
+# A parenthesised single name, such as (Kpq)
+ONE_NAME_GROUP_REGEX = re.compile(r"\(\s*([A-Za-z_]\w*)\s*\)")
 
 # A term such as Gp, Kpq or Gq: the symbol, then the locality
 TERM_REGEX = re.compile(r"(?P<symbol>[A-Z])(?P<locality>pq|p|q)")
@@ -72,9 +76,12 @@ class CompiledRime:
 
 def _parse_names(source: str, what: str) -> list[str | tuple[str, ...]]:
   """Parse ``source``, a bracketed list of names that may hold one level of
-  parenthesised groups, such as ``[Gp, (Kpq, Bpq), Gq]``."""
+  parenthesised groups, such as ``[Gp, (Kpq, Bpq), Gq]``. A group of one name,
+  such as ``(Kpq)``, needs no trailing comma."""
+  # Python reads (Kpq) as the name Kpq, so make it the tuple (Kpq,)
+  grouped = ONE_NAME_GROUP_REGEX.sub(r"(\1,)", source.strip())
   try:
-    node = ast.parse(source.strip(), mode="eval").body
+    node = ast.parse(grouped, mode="eval").body
   except SyntaxError as e:
     raise RimeParseError(f"{what} '{source.strip()}' isn't a list: {e.msg}") from e
 

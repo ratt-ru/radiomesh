@@ -262,3 +262,21 @@ def test_the_package_loads_only_the_spec_modules():
 def test_the_direction_must_be_forward_or_adjoint():
   with raises("'sideways'.*'forward'.*'adjoint'"):
     compile_rime("[Gp, Gq]: [I, Q] -> [XX]", {}, DEFAULTS, "sideways")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("group", ["(Kpq)", "( Kpq )", "(Kpq,)"])
+def test_a_one_term_group_needs_no_trailing_comma(group):
+  compiled = compile_rime(f"[Gp, {group}, Gq]: [I, Q] -> [XX]", {}, DEFAULTS, "forward")
+  assert (compiled.p, compiled.pq, compiled.q) == (("G",), ("K",), ("G",))
+
+
+@pytest.mark.parametrize(
+  "rime, named",
+  [
+    ("[(Gp), (Gq)]: [I, Q] -> [XX]", "more than one group"),
+    ("[Gp, Gq]: [(I), Q] -> [XX]", "can't hold a group"),
+  ],
+)
+def test_a_one_term_group_counts_as_a_group(rime, named):
+  with raises(named):
+    compile_rime(rime, {}, DEFAULTS, "forward")
